@@ -64,7 +64,92 @@ Nhận xét khi chạy thật: log JSON (`agent_request`, `startup`...) của b�
 
 ## Part 2: Docker
 
-_(đang làm)_
+### Exercise 2.1: Dockerfile questions (`02-docker/develop/Dockerfile`)
+
+1. **Base image:** `python:3.11`, bản Python đầy đủ (có compiler, header, nhiều tool hệ thống) nên rất nặng.
+2. **Working directory:** `/app` (`WORKDIR /app`); các lệnh `COPY`/`RUN`/`CMD` sau đó đều chạy tương đối trong `/app`.
+3. **Vì sao COPY `requirements.txt` trước?** Docker cache theo từng layer. Copy riêng requirements rồi `pip install` thì khi chỉ sửa `app.py`, layer cài dependency vẫn dùng cache, rebuild chỉ copy lại code (vài giây thay vì cài lại toàn bộ). Nếu copy toàn bộ code trước thì sửa 1 dòng code cũng làm hỏng cache bước `pip install`.
+4. **CMD vs ENTRYPOINT:** `ENTRYPOINT` là chương trình luôn chạy; `CMD` là lệnh/tham số mặc định, bị thay khi truyền lệnh vào `docker run <image> <cmd>`. Kết hợp: `ENTRYPOINT ["uvicorn"]` + `CMD ["app:app"]` → `docker run img other:app` chỉ thay tham số. File này chỉ dùng `CMD ["python", "app.py"]` nên có thể override cả lệnh (vd `docker run -it my-agent:develop bash` để debug).
+
+### Exercise 2.2: Build và run (`docker build -f 02-docker/develop/Dockerfile -t my-agent:develop .` từ repo root)
+
+```text
+$ curl -X POST "http://localhost:8000/ask?question=What%20is%20Docker%3F"
+{"answer":"Container là cách đóng gói app để chạy ở mọi nơi. Build once, run anywhere!"}
+$ curl http://localhost:8000/health
+{"status":"ok","uptime_seconds":0.9,"container":true}
+$ docker exec p2dev whoami
+root                                          ← bản develop chạy bằng root
+```
+
+(App develop nhận `question` qua query param; gửi JSON body như ví dụ trong CODE_LAB sẽ trả 422 `Field required` ở `loc: ["query","question"]`.)
+
+### Exercise 2.3: Multi-stage build và so sánh size
+
+- **Stage 1 (`builder`, `python:3.11-slim`):** cài `gcc`, `libpq-dev`, rồi `pip install --user` dependency vào `/root/.local`. Stage này chỉ để build, không deploy.
+- **Stage 2 (`runtime`, `python:3.11-slim` mới):** tạo user `appuser`, chỉ `COPY --from=builder /root/.local` (packages đã cài) + `main.py` + `utils/`, chạy bằng `USER appuser`, có `HEALTHCHECK`, `CMD uvicorn ... --workers 2`.
+- **Vì sao nhỏ hơn:** image cuối không chứa gcc, apt cache, pip cache, header build; base `slim` thay vì bản full (~1 GB).
+
+Đo bằng `docker image inspect -f '{{.Size}}'`:
+
+| Image | Base | Size |
+|---|---|---|
+| `my-agent:develop` | `python:3.11` single-stage | **1667.8 MB** (1,667,783,919 B) |
+| `my-agent:advanced` | `python:3.11-slim` multi-stage | **239.8 MB** (239,815,269 B) |
+| Chênh lệch | | **giảm 85.6%** (advanced = 14.4% của develop) |
+
+```text
+$ docker exec p2adv whoami
+appuser                                       ← non-root
+$ curl http://localhost:8000/health
+{"status":"ok","uptime_seconds":0.5,"version":"2.0.0","timestamp":"2026-11-26T16:00:47.947017"}
+```
+
+### Exercise 2.4: Docker Compose stack (`02-docker/production/docker-compose.yml`)
+
+```text
+              client (curl)
+                   │  :80 (và :443)
+                   ▼
+        ┌──────────────────────┐
+        │ nginx (nginx:alpine) │  reverse proxy, limit_req 10r/s burst 20 → 429
+        └──────────┬───────────┘
+                   │ proxy_pass http://agent_backend (agent:8000)
+   network "internal" (bridge) │
+                   ▼
+        ┌──────────────────────┐
+        │ agent (FastAPI,      │  build multi-stage target runtime,
+        │ uvicorn 2 workers)   │  KHÔNG publish port ra host
+        └─────┬──────────┬─────┘
+   redis://redis:6379   http://qdrant:6333
+              ▼                 ▼
+     ┌─────────────────┐  ┌────────────────────┐
+     │ redis:7-alpine  │  │ qdrant v1.9.0      │
+     │ volume redis_data│ │ volume qdrant_data │
+     └─────────────────┘  └────────────────────┘
+```
+
+- 4 service được start: `redis` và `qdrant` lên trước, `agent` chờ cả hai `service_healthy` (`depends_on.condition`), `nginx` lên sau `agent`.
+- Giao tiếp qua network nội bộ `internal`, gọi nhau bằng tên service (Docker DNS: `redis`, `qdrant`, `agent`). Chỉ nginx publish port ra host.
+
+```text
+$ docker compose -p k5-day14-docker up -d --build
+k5-day14-docker-agent-1    Up 2 seconds (health: starting)   8000/tcp
+k5-day14-docker-nginx-1    Up 2 seconds                      0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp
+k5-day14-docker-qdrant-1   Up 13 seconds (healthy)           6333-6334/tcp
+k5-day14-docker-redis-1    Up 13 seconds (healthy)           6379/tcp
+$ curl -i http://localhost/health
+HTTP/1.1 200 OK
+Server: nginx                                  ← đi qua nginx
+{"status":"ok","uptime_seconds":1.1,"version":"2.0.0",...}
+$ curl -X POST http://localhost/ask -H "Content-Type: application/json" -d '{"question":"Explain microservices"}'
+{"answer":"Đây là câu trả lời từ AI agent (mock). Trong production, đây sẽ là response từ OpenAI/Anthropic."}
+--- nginx log:
+connect() failed (111: Connection refused) while connecting to upstream ... "GET /health"   ← lần gọi khi agent chưa lên xong
+"POST /ask HTTP/1.1" 200 126 "-" "curl/8.18.0"
+```
+
+Log nginx cho thấy lần gọi đầu bị `Connection refused` vì `nginx` chỉ `depends_on: agent` (đã start) chứ không chờ agent **healthy**. Có thể sửa bằng `condition: service_healthy` cho nginx.
 
 ## Part 3: Cloud Deployment
 
