@@ -2,7 +2,65 @@
 
 ## Part 1: Localhost vs Production
 
-_(đang làm)_
+### Exercise 1.1: Anti-patterns found (`01-localhost-vs-production/develop/app.py`)
+
+1. **Hardcode secret** (dòng 17–18): `OPENAI_API_KEY = "sk-..."` và `DATABASE_URL` chứa `admin:password123` nằm thẳng trong code → push lên GitHub là lộ, muốn đổi key phải sửa code.
+2. **Không có config management** (dòng 21): `DEBUG = True`, `MAX_TOKENS = 500` cố định, không đổi được theo môi trường dev/staging/prod.
+3. **Log bằng `print` và log ra secret** (dòng 33–38): không có level, không có cấu trúc để parse; dòng 34 in luôn API key ra stdout (đã thấy thật trong log bên dưới).
+4. **Không có health check** (`GET /health` trả 404): platform không biết agent còn sống để restart, load balancer không biết khi nào route traffic.
+5. **Bind `localhost`** (dòng 51): trong container, `localhost` chỉ là chính container → bên ngoài không gọi vào được; phải bind `0.0.0.0`.
+6. **Port cứng 8000** (dòng 52): Railway/Render cấp port qua biến `PORT`, cứng port thì health check của platform fail.
+7. **`reload=True`** (dòng 53): chế độ dev, theo dõi file, tốn tài nguyên, không dành cho production.
+8. **Không xử lý graceful shutdown**: không có lifespan/SIGTERM handler, không đóng kết nối khi bị tắt.
+
+### Exercise 1.2: Chạy bản develop
+
+```text
+$ python app.py
+$ curl -X POST 'http://localhost:8000/ask?question=Hello'
+{"answer":"Tôi là AI agent được deploy lên cloud. Câu hỏi của bạn đã được nhận."}
+$ curl -i http://localhost:8000/health
+HTTP/1.1 404 Not Found
+
+--- stdout của app:
+INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
+[DEBUG] Got question: Hello
+[DEBUG] Using key: sk-hardcoded-fake-key-never-do-this      ← secret bị lộ ra log
+[DEBUG] Response: Tôi là AI agent được deploy lên cloud. ...
+```
+
+Bản production (chạy `PORT=8001 ENVIRONMENT=production AGENT_API_KEY=... python app.py`):
+
+```text
+Uvicorn running on http://0.0.0.0:8001                         ← bind 0.0.0.0, port từ env
+POST /ask  → {"question":"Hello","answer":"...","model":"gpt-4o-mini"}
+GET /health → {"status":"ok","uptime_seconds":0.3,"version":"1.0.0","environment":"production",...}
+GET /ready  → {"ready":true}
+SIGTERM    → INFO: Shutting down / Waiting for application shutdown / Application shutdown complete.
+```
+
+Nhận xét khi chạy thật: log JSON (`agent_request`, `startup`...) của bản production **không xuất hiện**. Lý do: `config.py` gọi `logging.warning("OPENAI_API_KEY not set ...")` lúc import, việc này tự tạo handler cho root logger, nên `logging.basicConfig(...)` trong `app.py` chạy sau thành no-op (root vẫn ở level WARNING). Sửa bằng `basicConfig(..., force=True)` hoặc cấu hình logging trước khi import config. Ở Part 6 tôi tránh lỗi này bằng logger riêng `agent` có handler và formatter JSON riêng.
+
+### Exercise 1.3: Comparison table
+
+| Feature | Develop | Production | Why Important? |
+|---------|---------|------------|----------------|
+| Config | Hardcode trong code (`DEBUG = True`, key, DB URL) | Đọc từ env var qua `config.py` (`Settings`), `.env.example` làm mẫu | Đổi cấu hình theo môi trường mà không sửa code (12-factor: config in env) |
+| Secrets | `OPENAI_API_KEY` viết thẳng, còn `print` ra log | Lấy từ env, `validate()` bắt buộc `AGENT_API_KEY` khi `ENVIRONMENT=production` (fail fast) | Không lộ key lên Git/log; thiếu secret thì crash ngay lúc start thay vì lỗi lúc chạy |
+| Logging | `print()` text tự do | JSON có `event`, không log secret (chỉ log `question_length`) | Log aggregator (Loki, Datadog) parse/lọc được; không rò rỉ dữ liệu |
+| Health check | Không có (`/health` 404) | `/health` (liveness) + `/ready` (readiness) + `/metrics` | Platform tự restart khi chết, LB chỉ route vào instance đã sẵn sàng |
+| Host binding | `localhost` | `0.0.0.0` (env `HOST`) | Trong container phải bind 0.0.0.0 mới nhận được traffic từ ngoài |
+| Port | Cứng `8000` | Env `PORT` | Railway/Render/Cloud Run tự cấp port |
+| Reload | `reload=True` luôn | `reload=settings.debug` | Reload chỉ dùng khi dev, tốn tài nguyên ở prod |
+| Shutdown | Không xử lý | `lifespan` đóng tài nguyên + handler SIGTERM | Không mất request đang xử lý khi redeploy/scale down |
+| Input | `question` qua query param | JSON body, trả 422 nếu thiếu `question` | Query string bị ghi vào access log/proxy log; body có validation rõ ràng |
+| CORS | Không cấu hình | `ALLOWED_ORIGINS` từ env | Chỉ cho frontend được phép gọi API |
+
+### Câu hỏi thảo luận
+
+1. **Push key hardcode lên GitHub public?** Bot quét GitHub tìm key trong vài phút → bị dùng chùa, mất tiền; xoá commit vẫn còn trong lịch sử/fork nên phải **revoke key ngay**, không chỉ xoá file.
+2. **Vì sao stateless quan trọng khi scale?** Nhiều instance sau load balancer, request kế tiếp có thể vào instance khác; state trong RAM sẽ lệch hoặc mất khi restart → phải đưa state ra Redis/DB (Part 5, Part 6).
+3. **Dev/prod parity thực tế:** cùng Dockerfile, cùng phiên bản Redis/Python, cùng cách cấu hình bằng env giữa máy dev và production (ở đây: `docker compose` local dùng đúng image deploy lên Railway), để "chạy được trên máy tôi" cũng chạy được trên cloud.
 
 ## Part 2: Docker
 
