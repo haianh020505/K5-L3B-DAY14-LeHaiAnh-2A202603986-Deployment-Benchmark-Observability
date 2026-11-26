@@ -184,7 +184,88 @@ Cách tôi làm trong Part 6 (`06-lab-complete/app/cost_guard.py`):
 
 ## Part 5: Scaling & Reliability
 
-_(đang làm)_
+### Exercise 5.1: Health checks (`05-scaling-reliability/develop/app.py`)
+
+- `/health` (liveness): chỉ trả lời "process còn sống", kèm uptime/version/checks; non-200 → platform restart container.
+- `/ready` (readiness): trả **503** khi `_is_ready = False` (đang khởi động hoặc đang shutdown); load balancer dựa vào đó để không route traffic vào.
+
+```text
+GET /health → {"status":"ok","uptime_seconds":0.6,"version":"1.0.0","environment":"development",...,"checks":{"memory":{"status":"ok","note":"psutil not installed"}}}
+GET /ready  → {"ready":true,"in_flight_requests":1}
+```
+
+Tách hai endpoint vì Redis/DB chết thì **không nên restart** container (restart không sửa được Redis) mà chỉ nên ngừng nhận traffic: `/health` vẫn 200, `/ready` 503. Part 6 của tôi làm đúng như vậy (grader kiểm tra bằng cách trỏ `REDIS_URL` vào port chết).
+
+### Exercise 5.2: Graceful shutdown
+
+Gửi `/ask` rồi `kill -TERM` app ngay sau 0.05s:
+
+```text
+response của request đang bay: {"answer":"Agent đang hoạt động tốt! (mock response) ..."} [HTTP 200, 3.04s]
+exit code app: 0
+--- log:
+INFO:     Shutting down                                   ← nhận SIGTERM, ngừng nhận request mới
+INFO:     127.0.0.1:41258 - "POST /ask?question=Long%20task HTTP/1.1" 200 OK   ← request đang chạy vẫn xong
+INFO:     Waiting for application shutdown.
+INFO 🔄 Graceful shutdown initiated...                     ← lifespan shutdown: chờ in-flight = 0
+INFO ✅ Shutdown complete
+INFO:     Finished server process [2216]
+```
+
+Request đang xử lý **hoàn thành (200)** dù SIGTERM tới giữa chừng. Uvicorn bắt SIGTERM: đóng socket, chờ request đang chạy (tối đa `timeout_graceful_shutdown=30`), chạy phần shutdown của `lifespan`, rồi thoát với exit code 0. Trong Docker, điều kiện là uvicorn phải là PID 1 (`exec` trong `CMD`) để nhận được SIGTERM, nếu không `docker stop` sẽ đợi 10s rồi SIGKILL.
+
+### Exercise 5.3: Stateless design
+
+`05-scaling-reliability/production/app.py` lưu session vào Redis (`SETEX session:<id>` với TTL 3600s) thay vì dict trong RAM. Lý do: chạy 3 instance thì mỗi instance có RAM riêng; dict trong RAM khiến request sau vào instance khác thì mất lịch sử, restart cũng mất. State nằm ở Redis thì instance nào cũng phục vụ được bất kỳ request nào. Part 6 của tôi cũng không giữ state trong process: rate limit (`rate:*` sorted set) và cost (`cost:YYYY-MM`) đều ở Redis.
+
+### Exercise 5.4: Load balancing (`docker compose -p k5-day14-scaling up -d --scale agent=3`)
+
+```text
+k5-day14-scaling-agent-1   Up 22 seconds (healthy)
+k5-day14-scaling-agent-2   Up 22 seconds (healthy)
+k5-day14-scaling-agent-3   Up 22 seconds (healthy)
+k5-day14-scaling-nginx-1   Up 22 seconds
+k5-day14-scaling-redis-1   Up 33 seconds (healthy)
+
+10 request POST /chat qua nginx (localhost:8080), đếm theo served_by:
+      3 instance-4472c6 redis
+      4 instance-8d70db redis
+      3 instance-9be2f4 redis
+```
+
+Nginx `upstream` chia đều round-robin sang 3 agent (agent không expose port, chỉ vào được qua nginx). Tổng số `POST /chat` trong `docker compose logs agent` cả buổi: agent-1: 5, agent-2: 7, agent-3: 8.
+
+### Exercise 5.5: Test stateless
+
+`python test_stateless.py`:
+
+```text
+Request 1: [instance-4472c6]  Q: What is Docker?
+Request 2: [instance-9be2f4]  Q: Why do we need containers?
+Request 3: [instance-8d70db]  Q: What is Kubernetes?
+Request 4: [instance-4472c6]  Q: How does load balancing work?
+Request 5: [instance-9be2f4]  Q: What is Redis used for?
+Total requests: 5
+Instances used: {'instance-9be2f4', 'instance-4472c6', 'instance-8d70db'}
+✅ All requests served despite different instances!
+--- Conversation History ---
+Total messages: 10
+✅ Session history preserved across all instances via Redis!
+```
+
+Script mẫu không tự kill instance, nên tôi kill thủ công: tạo session, `docker stop` 1 agent, rồi gọi tiếp bằng `session_id` cũ:
+
+```text
+session: a5d16e81-597b-41b7-bd29-334d898fd18b
+đã docker stop /k5-day14-scaling-agent-1
+follow-up 1 -> instance-8d70db turn 3
+follow-up 2 -> instance-8d70db turn 4
+follow-up 3 -> instance-4472c6 turn 5
+follow-up 4 -> instance-8d70db turn 6
+history: {'messages': 10, 'count': 10}
+```
+
+Mất 1 instance thì nginx chuyển traffic sang 2 instance còn lại, `turn` tăng liên tục, history đủ 10 message → conversation không mất vì state nằm ở Redis.
 
 ## Part 6: Final Project
 
