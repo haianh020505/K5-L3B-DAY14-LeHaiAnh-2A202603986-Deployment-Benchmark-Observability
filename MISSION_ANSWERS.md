@@ -14,7 +14,81 @@ _(đang làm)_
 
 ## Part 4: API Security
 
-_(đang làm)_
+### Exercise 4.1: API key (`04-api-gateway/develop`, chạy với `AGENT_API_KEY=secret-key-123`)
+
+- **Key được check ở đâu?** Trong dependency `verify_api_key()`, đọc header `X-API-Key` bằng `APIKeyHeader`, gắn vào `/ask` qua `Depends(verify_api_key)`.
+- **Sai key thì sao?** Thiếu key → **401**; có key nhưng sai → **403** `Invalid API key.` (bản Part 6 của tôi trả 401 cho cả hai trường hợp theo yêu cầu đề).
+- **Rotate key thế nào?** Key đọc từ biến môi trường `AGENT_API_KEY`: đặt giá trị mới trên platform rồi restart/redeploy, không cần sửa code. Muốn rotate không downtime thì cho phép tạm thời cả key cũ và key mới (vd biến chứa danh sách key), sau đó gỡ key cũ.
+
+```text
+===== không có key
+HTTP/1.1 401 Unauthorized
+content-type: application/json
+
+{"detail":"Missing API key. Include header: X-API-Key: <your-key>"}
+===== sai key
+HTTP/1.1 403 Forbidden
+
+{"detail":"Invalid API key."}
+===== có key
+HTTP/1.1 200 OK
+
+{"question":"Hello","answer":"Đây là câu trả lời từ AI agent (mock). Trong production, đây sẽ là response từ OpenAI/Anthropic."}
+```
+
+### Exercise 4.2: JWT (`04-api-gateway/production`)
+
+JWT flow: `POST /auth/token` với username/password → server ký token HS256 chứa `sub`, `role`, `exp` (60 phút) bằng `JWT_SECRET` → client gửi `Authorization: Bearer <token>` → `verify_token()` kiểm chữ ký và hạn, không cần tra database mỗi request.
+
+```text
+===== lấy token (student/demo123)
+{"access_token":"<TOKEN-ĐÃ-CHE>","token_type":"bearer","expires_in_minutes":60,...}
+===== gọi /ask bằng token
+HTTP/1.1 200 OK
+x-content-type-options: nosniff
+x-frame-options: DENY
+
+{"question":"Explain JWT","answer":"Agent đang hoạt động tốt! (mock response) Hỏi thêm câu hỏi đi nhé.","usage":{"requests_remaining":9,...}}
+===== token sai
+HTTP/1.1 403 Forbidden
+
+{"detail":"Invalid token."}
+```
+
+### Exercise 4.3: Rate limiting
+
+- **Algorithm:** sliding window log — mỗi user một `deque` timestamp, bỏ các timestamp cũ hơn 60s rồi đếm.
+- **Limit:** user thường 10 req/phút (`rate_limiter_user`), admin 100 req/phút (`rate_limiter_admin`).
+- **Bypass cho admin:** không bypass hẳn mà chọn limiter theo `role` trong JWT: `role == "admin"` → dùng limiter 100 req/phút.
+
+Vòng lặp 20 request bằng token của `student`:
+
+```text
+request 1 -> 200
+...
+request 9 -> 200
+request 10 -> 429
+--- response đầy đủ của request bị chặn:
+HTTP/1.1 429 Too Many Requests
+x-ratelimit-limit: 10
+x-ratelimit-remaining: 0
+retry-after: 59
+
+{"detail":{"error":"Rate limit exceeded","limit":10,"window_seconds":60,"retry_after_seconds":59}}
+```
+
+(Request đầu tiên ở 4.2 cũng tính vào cửa sổ 60s, nên request thứ 10 của vòng lặp là request thứ 11 → bị chặn.)
+
+### Exercise 4.4: Cost guard
+
+Bản mẫu (`cost_guard.py`): mỗi user $1/ngày, toàn hệ thống $10/ngày; trước khi gọi LLM `check_budget()` trả **402** nếu user hết budget, **503** nếu hết budget toàn cục; cảnh báo khi dùng 80%. Nhược điểm: state nằm trong RAM nên mất khi restart và không chia sẻ được giữa nhiều instance.
+
+Cách tôi làm trong Part 6 (`06-lab-complete/app/cost_guard.py`):
+
+- Ước lượng token (~4 ký tự/token), tính tiền theo giá input/output per 1K token.
+- Cộng dồn bằng `INCRBYFLOAT` vào key Redis theo tháng `cost:YYYY-MM`, đặt `EXPIRE` 32 ngày → tự reset đầu tháng, mọi instance dùng chung, restart không mất.
+- `check_budget()` gọi **trước** LLM: tổng đã tiêu ≥ `MONTHLY_BUDGET_USD` (mặc định $10) → **402 Payment Required**. `record_cost()` gọi **sau** LLM với số token thực tế.
+- Rate limit chặn **tốc độ** (một client spam), cost guard chặn **tổng tiền** (nhiều client hợp lệ cộng lại vẫn có thể đốt hết ngân sách) — cần cả hai.
 
 ## Part 5: Scaling & Reliability
 
