@@ -10,7 +10,41 @@ _(đang làm)_
 
 ## Part 3: Cloud Deployment
 
-_(đang làm)_
+### Exercise 3.1: Railway deployment
+
+- URL: https://agent-production-fe244e81.up.railway.app (deploy thẳng agent Part 6 trong `06-lab-complete/`, kèm Redis của Railway)
+- Chi tiết lệnh deploy, biến môi trường, kết quả test: [DEPLOYMENT.md](DEPLOYMENT.md)
+- Screenshot: [dashboard](screenshots/dashboard.png), [running](screenshots/running.png), [test](screenshots/test.png)
+
+```text
+/health -> 200
+/ready -> 200
+/ask không key -> 401
+/ask có key -> 200
+python check_production_ready.py --public-url https://agent-production-fe244e81.up.railway.app
+  → ✅ Public URL: GET .../health → 200 · Result: 12/12 tiêu chí đạt · 44/44 checks passed
+```
+
+### Exercise 3.2: So sánh `railway.toml` với `render.yaml`
+
+| | `06-lab-complete/railway.toml` | `06-lab-complete/render.yaml` |
+|---|---|---|
+| Phạm vi | Cấu hình **1 service** (cách build + deploy) | Blueprint **cả hạ tầng**: web service + Redis (Key Value) |
+| Build | `builder = "DOCKERFILE"` | `runtime: docker`, `rootDir: 06-lab-complete` |
+| Health check | `healthcheckPath = "/health"`, timeout 100s | `healthCheckPath: /health` |
+| Restart | `restartPolicyType = "ON_FAILURE"`, tối đa 3 lần | Render tự restart, không cấu hình trong file |
+| Redis | Tạo riêng (`railway add --database redis`), nối bằng biến `${{Redis.REDIS_URL}}` | Khai báo luôn service `keyvalue`, `REDIS_URL` lấy bằng `fromService ... connectionString` |
+| Secret | Không ghi trong file, đặt bằng `railway variables` | `AGENT_API_KEY: generateValue: true` (Render tự sinh), không ghi giá trị |
+| PORT | Railway inject `PORT`, app đọc qua `${PORT:-8000}` | Render cũng inject `PORT`, cùng Dockerfile chạy được |
+
+Tóm lại: Railway tách cấu hình build/deploy (file) khỏi hạ tầng và biến (CLI/dashboard); Render gom cả hạ tầng, liên kết giữa các service và secret vào một file IaC, nên dựng lại môi trường bằng một lần "New Blueprint".
+
+### Exercise 3.3: Pipeline Cloud Run (chỉ đọc, không deploy)
+
+- `cloudbuild.yaml` là pipeline CI/CD 4 bước chạy khi push lên `main`: **test** (pytest trong `python:3.11-slim`) → **build** image gắn tag `$COMMIT_SHA` và `latest`, dùng `--cache-from` để tái dùng layer → **push** lên Container Registry → **deploy** lên Cloud Run (`asia-southeast1`).
+- Mỗi bước có `waitFor` bước trước, nên test fail thì không build và không deploy. Deploy bằng tag `$COMMIT_SHA` nên rollback được về đúng commit.
+- Lúc deploy đặt min 1 instance (tránh cold start), max 10, 512Mi/1 CPU, timeout 60s; secret lấy từ **Secret Manager** (`--set-secrets`), không hardcode.
+- `service.yaml` mô tả cùng service đó dưới dạng Knative IaC: `containerConcurrency: 80`, resource requests/limits, `livenessProbe` → `/health`, `startupProbe` → `/ready`, `AGENT_API_KEY` và `OPENAI_API_KEY` qua `secretKeyRef`.
 
 ## Part 4: API Security
 
